@@ -9,10 +9,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Options;
-using Microsoft.IdentityModel.Tokens;
+using System.Buffers.Text;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
-using Soenneker.Hashing.Sha256;
 using Soenneker.WorkOs.Auth.Abstract;
 using Soenneker.WorkOs.Auth.Models;
 using Soenneker.WorkOs.Auth.Options;
@@ -24,8 +23,6 @@ namespace Soenneker.WorkOs.Auth;
 
 public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
 {
-    private static readonly Sha256HashingUtil _sha256 = new();
-
     private static readonly JwtSecurityTokenHandler _tokenHandler = new();
 
     private readonly IWorkOsOpenApiClientUtil _clientUtil;
@@ -43,7 +40,7 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
             throw new ArgumentOutOfRangeException(nameof(byteLength), byteLength,
                 "State entropy must be between 16 and 128 bytes.");
 
-        return Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(byteLength));
+        return RandomToken(byteLength);
     }
 
     public WorkOsPkcePair CreatePkcePair(int verifierByteLength = 64)
@@ -52,7 +49,7 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
             throw new ArgumentOutOfRangeException(nameof(verifierByteLength), verifierByteLength,
                 "PKCE verifier entropy must be between 32 and 96 bytes so its encoded length remains within RFC 7636 limits.");
 
-        string verifier = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(verifierByteLength));
+        string verifier = RandomToken(verifierByteLength);
         return new WorkOsPkcePair(verifier, CreateCodeChallenge(verifier));
     }
 
@@ -62,7 +59,26 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
             throw new ArgumentException("The PKCE verifier must contain 43-128 RFC 7636 unreserved characters.",
                 nameof(codeVerifier));
 
-        return Base64UrlEncoder.Encode(_sha256.Hash(Encoding.ASCII.GetBytes(codeVerifier)));
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        ComputeChallenge(codeVerifier, digest);
+        return Base64Url.EncodeToString(digest);
+    }
+
+    private static string RandomToken(int length)
+    {
+        Span<byte> bytes = stackalloc byte[length];
+        RandomNumberGenerator.Fill(bytes);
+        string token = Base64Url.EncodeToString(bytes);
+        CryptographicOperations.ZeroMemory(bytes);
+        return token;
+    }
+
+    private static void ComputeChallenge(string verifier, Span<byte> digest)
+    {
+        Span<byte> bytes = stackalloc byte[128];
+        int count = Encoding.ASCII.GetBytes(verifier, bytes);
+        SHA256.HashData(bytes[..count], digest);
+        CryptographicOperations.ZeroMemory(bytes);
     }
 
     public bool IsValidPkceValue(string? value)
@@ -76,9 +92,14 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
         if (!IsValidPkceValue(codeVerifier) || !IsValidPkceValue(expectedChallenge))
             return false;
 
-        byte[] actual = Encoding.ASCII.GetBytes(CreateCodeChallenge(codeVerifier));
-        byte[] expected = Encoding.ASCII.GetBytes(expectedChallenge);
-        return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
+        if (expectedChallenge.Length != 43) return false;
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        Span<byte> actual = stackalloc byte[43];
+        Span<byte> expected = stackalloc byte[43];
+        ComputeChallenge(codeVerifier, digest);
+        Base64Url.EncodeToUtf8(digest, actual);
+        Encoding.ASCII.GetBytes(expectedChallenge, expected);
+        return CryptographicOperations.FixedTimeEquals(actual, expected);
     }
 
     public WorkOsAuthorizationRedirect CreateAuthorizationRedirect(WorkOsAuthorizationRequest request)
