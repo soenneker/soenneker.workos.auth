@@ -94,4 +94,24 @@ public sealed class WorkOsAuthUtilTests : HostedUnitTest
 
         await Assert.That(_util.GetSessionId(accessToken)).IsEqualTo("session_123");
     }
+
+    [Test]
+    public async ValueTask Default_authorization_url_preserves_encoded_values_and_omits_blank_hint()
+    {
+        var request = new WorkOsAuthorizationRequest
+        {
+            RedirectUri = "https://example.org/callback?x=a%2Bb&y=1",
+            LoginHint = "  ",
+            Provider = " "
+        };
+
+        string challenge = new string('a', 43);
+        var uri = new System.Uri(_util.BuildAuthorizationUrl(request, "a+b#?", challenge));
+        var query = QueryHelpers.ParseQuery(uri.Query);
+        await Assert.That(query["redirect_uri"].ToString()).IsEqualTo(request.RedirectUri);
+        await Assert.That(query["provider"].ToString()).IsEqualTo("authkit");
+        await Assert.That(query["state"].ToString()).IsEqualTo("a+b#?");
+        await Assert.That(query["code_challenge"].ToString()).IsEqualTo(challenge);
+        await Assert.That(query.ContainsKey("login_hint")).IsFalse();
+    }
 }

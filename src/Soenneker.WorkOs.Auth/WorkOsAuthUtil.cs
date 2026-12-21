@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.IO;
+using System.Buffers;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -23,6 +24,7 @@ namespace Soenneker.WorkOs.Auth;
 
 public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
 {
+    private static readonly SearchValues<char> _pkceCharacters = SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~");
     private static readonly JwtSecurityTokenHandler _tokenHandler = new();
 
     private readonly IWorkOsOpenApiClientUtil _clientUtil;
@@ -83,8 +85,7 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
 
     public bool IsValidPkceValue(string? value)
     {
-        return value is { Length: >= 43 and <= 128 } && value.All(static character =>
-            char.IsAsciiLetterOrDigit(character) || character is '-' or '.' or '_' or '~');
+        return value is { Length: >= 43 and <= 128 } && !value.AsSpan().ContainsAnyExcept(_pkceCharacters);
     }
 
     public bool MatchesCodeChallenge(string codeVerifier, string expectedChallenge)
@@ -123,7 +124,26 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
         RequireAbsoluteUri(request.RedirectUri, nameof(request.RedirectUri));
         RequireAbsoluteUri(_options.AuthorizeUrl, nameof(_options.AuthorizeUrl));
 
-        var parameters = new Dictionary<string, string?>();
+        string? loginHint = NormalizeOptional(request.LoginHint);
+        if (request.AdditionalParameters.Count == 0)
+        {
+            // QueryHelpers omits null values and handles existing queries and fragments.
+            KeyValuePair<string, string?>[] fields =
+            [
+                new("client_id", GetClientId()),
+                new("provider", NormalizeOptional(request.Provider) ?? "authkit"),
+                new("redirect_uri", request.RedirectUri),
+                new("response_type", "code"),
+                new("state", state),
+                new("code_challenge", codeChallenge),
+                new("code_challenge_method", "S256"),
+                new("login_hint", loginHint)
+            ];
+
+            return QueryHelpers.AddQueryString(_options.AuthorizeUrl, fields);
+        }
+
+        var parameters = new Dictionary<string, string?>(request.AdditionalParameters.Count + (loginHint == null ? 7 : 8));
 
         foreach ((string key, string? value) in request.AdditionalParameters)
         {
@@ -139,8 +159,8 @@ public sealed class WorkOsAuthUtil : IWorkOsAuthUtil
         parameters["code_challenge"] = codeChallenge;
         parameters["code_challenge_method"] = "S256";
 
-        if (!string.IsNullOrWhiteSpace(request.LoginHint))
-            parameters["login_hint"] = request.LoginHint;
+        if (loginHint != null)
+            parameters["login_hint"] = loginHint;
 
         return QueryHelpers.AddQueryString(_options.AuthorizeUrl, parameters);
     }
